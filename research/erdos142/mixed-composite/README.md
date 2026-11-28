@@ -52,6 +52,21 @@ A second deletion set, $C=\{p+1,2p+3\}\cup\{jp+2:2\le j\le p\}$, meets every pro
 
 For any prescribed cutoff $D$, let $F=\max(2,D)!$. The residue $F-1$ is coprime to $F(F+1)$ since $F$ is even. Dirichlet's theorem gives arbitrarily large primes $p\equiv F-1\pmod{F(F+1)}$. Every positive $d\le D$ divides $p+1$, so $C$ meets all progressions of those differences and all upper-half differences. The length $p+2$ is composite because $F+1$ is a proper divisor. Moreover, $p+2\equiv1\pmod{F}$, so **every prime factor of $p+2$ is greater than $D$**. Thus the obstruction persists for composite lengths whose least prime factor grows arbitrarily large. Both assertions are formalized in Lean. [Proofs of the centered construction and the prime-factor condition](SparseDifferences.lean)
 
+### Smallest sufficient differences in six cases
+
+In the following cases, the five differences $1,2,i,j,p$ already force the upper bound. The general one-difference obstruction proves that two intermediate differences are necessary even if one includes the entire upper half. Each displayed pair also minimizes the largest intermediate difference. For the corresponding lower bound, the last column gives a number divisible by every positive integer smaller than that cutoff; use the appropriate deletion set above.
+
+| $p$ | Intermediate differences $i,j$ | Least possible largest intermediate difference | Construction for the lower bound |
+|---:|---|---:|---|
+| 13 | 3, 5 | 5 | $p-1=12$ |
+| 19 | 3, 4 | 4 | $p-1=18$ |
+| 23 | 4, 5 | 5 | $p+1=24$ |
+| 31 | 3, 4 | 4 | $p-1=30$ |
+| 37 | 3, 5 | 5 | $p-1=36$ |
+| 43 | 3, 4 | 4 | $p-1=42$ |
+
+Run `python verify_pairs.py --checker /path/to/drat-trim`. It rebuilds each formula from the five displayed differences, recovers positive LRAT hints from the supplied proof, and independently replays every hint. The $p=31$ proof is the same file used in the main table.
+
 ## Encoding the upper bound
 
 Each Boolean variable says whether its position is deleted. Every progression of a selected difference contributes a clause requiring at least one deletion. For each selected $d$, partition the interval into its residue classes. A class of length $L$ needs at least $\lfloor L/k\rfloor$ deletions by its disjoint blocks of length $k$. Reserving these minima in the other classes gives a cap for this one. In its prefix of length $i$ the count lies between $\lfloor i/k\rfloor$ and the smaller of $i$ and the cap minus $\lfloor(L-i)/k\rfloor$. Threshold variables record those prefix counts. Four implications express that advancing one position adds its deletion indicator. Between two prefixes a distance $tk$ apart the count must rise by at least $t$. Every hypothetical cover extends to a satisfying assignment by using its actual prefix counts. The residue-class count method was previously applied to the separate prime-length conjecture. [Prior work for Conjecture 4.2](https://github.com/Deldor14/open-math-agents/tree/6d79a1ea97e5a731ed89befca74c158718cfe3af/research/erdos142-parity/prime-cases)

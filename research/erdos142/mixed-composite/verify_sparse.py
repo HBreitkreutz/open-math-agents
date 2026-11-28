@@ -20,10 +20,10 @@ DIFFERENCES = {
 }
 
 
-def verify(p, checker):
+def verify(p, checker, differences=None, proof_file=None):
     k, n = p+2, p*(p+1)+3
     check_constructions(p)
-    var_count, formula = generate(k, n, p+1, DIFFERENCES[p])
+    var_count, formula = generate(k, n, p+1, DIFFERENCES[p] if differences is None else differences)
     with TemporaryDirectory() as temp:
         work = Path(temp)
         cnf, proof, hints = work/"problem.cnf", work/"proof.drat", work/"proof.lrat"
@@ -31,7 +31,7 @@ def verify(p, checker):
             print("p cnf", var_count, len(formula), file=stream)
             for clause in formula:
                 print(*clause, 0, file=stream)
-        with lzma.open(HERE/f"p{p}.drat.xz","rb") as src, proof.open("wb") as dst:
+        with lzma.open(proof_file or HERE/f"p{p}.drat.xz","rb") as src, proof.open("wb") as dst:
             shutil.copyfileobj(src,dst)
         checked = subprocess.run([checker,str(cnf),str(proof),"-i","-U","-L",str(hints)],
                                  stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
