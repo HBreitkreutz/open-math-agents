@@ -4,8 +4,9 @@ def progressions(k, n):
         for a in range(1, n - (k - 1) * d + 1):
             yield list(range(a, a + k*d, d))
 
-def generate(k, n, budget):
-    clauses = list(progressions(k,n))
+def generate(k, n, budget, steps=None):
+    selected = set(steps) if steps is not None else set(range(1,(n-1)//(k-1)+1))
+    clauses = [edge for edge in progressions(k,n) if edge[1]-edge[0] in selected]
     total = n
     def negate(lit):
         return (not lit) if isinstance(lit, bool) else -lit
@@ -14,6 +15,8 @@ def generate(k, n, budget):
             clauses.append([x for x in lits if x is not False])
 
     for step in range(1, (n - 1) // (k - 1) + 1):
+        if step not in selected:
+            continue
         lines = [range(a,n+1,step) for a in range(1,step+1)]
         minimum = sum(len(line)//k for line in lines)
         for line in lines:
