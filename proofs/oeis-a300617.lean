@@ -94,7 +94,7 @@ lemma first_product_coeff {n : ℕ} (f e : PowerSeries ℚ)
   rw [coeff_mul, Finset.sum_eq_single (n, 0)]
   · simp [he]
   · rintro ⟨i, j⟩ hij hp
-    have heq : i + j = n := Finset.mem_antidiagonal.mp hij
+    have heq : i + j = n := by simpa using hij
     have hi : i < n := by
       by_contra! hh
       exact hp (Prod.ext (by dsimp; omega) (by dsimp; omega))
@@ -163,7 +163,7 @@ lemma integer_product_lower (f h : PowerSeries ℚ) (n : ℕ)
   rw [coeff_mul]
   apply integers.sum_mem
   rintro ⟨i, j⟩ hij
-  have hsum : i + j = n := Finset.mem_antidiagonal.mp hij
+  have hsum : i + j = n := by simpa using hij
   change coeff i f * coeff j h ∈ integers
   by_cases hi : i = 0
   · simp [hi, f0]
