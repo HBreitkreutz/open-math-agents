@@ -67,7 +67,7 @@ lemma first_product_coeff {n : ℕ} (f e : PowerSeries ℚ)
   rw [coeff_mul, Finset.sum_eq_single (n, 0)]
   · simp [he]
   · rintro ⟨i, j⟩ hij hp
-    have heq : i + j = n := Finset.mem_antidiagonal.mp hij
+    have heq : i + j = n := by simpa using hij
     have hi : i < n := by
       by_contra! hh
       exact hp (Prod.ext (by dsimp; omega) (by dsimp; omega))
@@ -176,7 +176,7 @@ lemma vanishes_mul_euler {f g : PowerSeries ℚ} {k : ℕ} (hf : vanishes f k) :
   rw [coeff_mul]
   apply Finset.sum_eq_zero
   rintro ⟨a,b⟩ hab
-  have hs : a+b=i := Finset.mem_antidiagonal.mp hab
+  have hs : a+b=i := by simpa using hab
   change coeff a f * coeff b (euler g) = 0
   by_cases hz : b = 0
   · simp [hz, euler_coeff]
@@ -205,7 +205,7 @@ lemma integral_mul_euler {f g : PowerSeries ℚ} {N : ℕ}
   rw [coeff_mul]
   apply integral_sum
   rintro ⟨a,b⟩ hab
-  have hs : a + b = i := Finset.mem_antidiagonal.mp hab
+  have hs : a + b = i := by simpa using hab
   change ∃ z : ℤ, coeff a f * coeff b (euler g) = (z : ℚ)
   by_cases h : a = 0
   · exact ⟨0, by simp [h, f0]⟩
