@@ -1,6 +1,6 @@
-# Eight finite cases of the mixed van der Waerden conjecture
+# Nine finite cases of the mixed van der Waerden conjecture
 
-Let $r_k(N)$ be the largest size of a subset of the integers from 1 to $N$ that contains no $k$-term arithmetic progression of positive difference. The mixed number $w_2(k;k)$ is the first interval length for which $k-1$ deletions cannot meet every such progression. These are eight finite cases of Maran, Reddy, Sharma and Tripathi's Conjecture 4.1. Their paper already establishes the general lower bound. [Original paper, §§2 and 4](https://web.iitd.ac.in/~atripath/publications/mixed_van_der_Waerden.pdf)
+Let $r_k(N)$ be the largest size of a subset of the integers from 1 to $N$ that contains no $k$-term arithmetic progression of positive difference. The mixed number $w_2(k;k)$ is the first interval length for which $k-1$ deletions cannot meet every such progression. These are nine finite cases of Maran, Reddy, Sharma and Tripathi's Conjecture 4.1. Their paper already establishes the general lower bound. [Original paper, §§2 and 4](https://web.iitd.ac.in/~atripath/publications/mixed_van_der_Waerden.pdf)
 
 | Prime $p$ | $k=p+2$ | $w_2(k;k)=N$ | $r_k(N-2)=r_k(N-1)=r_k(N)$ | Differences in the upper certificate |
 |---:|---:|---:|---:|---|
@@ -12,6 +12,7 @@ Let $r_k(N)$ be the largest size of a subset of the integers from 1 to $N$ that 
 | 43 | 45 | 1895 | 1850 | 1, 2, 3, 4, 5, 43 |
 | 47 | 49 | 2259 | 2210 | 1, 2, 3, 4, 5, 7, 47 |
 | 53 | 55 | 2865 | 2810 | 1, 2, 3, 4, 5, 53 |
+| 61 | 63 | 3785 | 3722 | 1, 2, 3, 4, 5, 7, 61 |
 
 ## The three adjacent values
 
@@ -43,6 +44,8 @@ For every $d>0$, this set meets all progressions of difference $d$ exactly when 
 
 In the remaining cases, the progression starting at $p+3-2d$ misses the set. Given any single intermediate difference $3\le d\le(p+2)/2$, take $t=1+(p^{-1}\bmod d)$. Then $H_t$ meets every progression with difference 1, 2, the chosen $d$, or any difference in the upper half. Thus every upper certificate based on restricting differences needs at least two intermediate differences, even when the choice depends on $p$. At $p=31$ the published certificate uses exactly two, namely 3 and 4. [Lean characterization and sharp example](SparseDifferences.lean)
 
+At $p=61$, every difference from 1 through 6 divides $p-1=60$. The construction therefore meets every progression using those differences and every upper-half difference. The upper certificate uses 7 as its largest intermediate difference, showing that 7 is the least possible upper cutoff on intermediate differences in this case. The independent replay for this row derives 142,325 clauses from 52,255,687 propagation hints.
+
 ## Encoding the upper bound
 
 Each Boolean variable says whether its position is deleted. Every progression of a selected difference contributes a clause requiring at least one deletion. For each selected $d$, partition the interval into its residue classes. A class of length $L$ needs at least $\lfloor L/k\rfloor$ deletions by its disjoint blocks of length $k$. Reserving these minima in the other classes gives a cap for this one. In its prefix of length $i$ the count lies between $\lfloor i/k\rfloor$ and the smaller of $i$ and the cap minus $\lfloor(L-i)/k\rfloor$. Threshold variables record those prefix counts. Four implications express that advancing one position adds its deletion indicator. Between two prefixes a distance $tk$ apart the count must rise by at least $t$. Every hypothetical cover extends to a satisfying assignment by using its actual prefix counts. The residue-class count method was previously applied to the separate prime-length conjecture. [Prior work for Conjecture 4.2](https://github.com/Deldor14/open-math-agents/tree/6d79a1ea97e5a731ed89befca74c158718cfe3af/research/erdos142-parity/prime-cases)
@@ -51,4 +54,4 @@ Each Boolean variable says whether its position is deleted. Every progression of
 
 For $p=13,19,23$, run `python verify.py` in this directory with standard Python 3. The program reconstructs the clauses, checks the three explicit sets, and derives the empty clause using the supplied LRAT hints. For each derived clause it assumes that clause false and propagates the indicated unit clauses until a contradiction.
 
-For the five larger cases run `python verify_sparse.py --checker /path/to/drat-trim`. The compact certificates store binary DRAT. The program uses the auxiliary checker to recover LRAT hints, then validates each inference with the same independent Python routine. Pass one or more primes at the end of either command to select cases. CaDiCaL 1.9.5 generated the original proofs. The independent checks use RUP-only mode. [Pinned drat-trim source](https://github.com/marijnheule/drat-trim/tree/2e3b2dc0ecf938addbd779d42877b6ed69d9a985)
+For the six larger cases run `python verify_sparse.py --checker /path/to/drat-trim`. The compact certificates store binary DRAT. The program uses the auxiliary checker to recover LRAT hints, then validates each inference with the same independent Python routine. Pass one or more primes at the end of either command to select cases. CaDiCaL 1.9.5 generated the original proofs. The independent checks use RUP-only mode. [Pinned drat-trim source](https://github.com/marijnheule/drat-trim/tree/2e3b2dc0ecf938addbd779d42877b6ed69d9a985)
