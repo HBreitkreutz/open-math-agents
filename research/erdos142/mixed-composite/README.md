@@ -31,6 +31,18 @@ It has at most $p+1$ elements in the full interval. For every positive $d$, it m
 
 Consequently no fixed list of small differences, even supplemented by every difference in the upper half of the feasible range, suffices uniformly. Given a cutoff $D$, take arbitrarily large primes $p\equiv1\bmod 3D!$. Then $p+2$ is composite, and every positive $d\le D$ divides $p-1$. The same deletion set meets every progression with an allowed difference. Both the exact characterization and the arbitrarily-large-prime corollary are checked in Lean 4.33.1. [Lean proof](SparseDifferences.lean)
 
+### A single intermediate difference never suffices
+
+The same Lean file proves a stronger statement for every prime $p\ge5$. For $2\le t\le p+1$, use
+$$H_t=\{p+1,tp+2\}\cup\{jp+3:2\le j\le p\}.$$
+For every $d>0$, this set meets all progressions of difference $d$ exactly when at least one of the following holds.
+
+- $d\le2$
+- $2d>p+2$
+- $t\le d$ and $d\mid (t-1)p-1$
+
+In the remaining cases, the progression starting at $p+3-2d$ misses the set. Given any single intermediate difference $3\le d\le(p+2)/2$, take $t=1+(p^{-1}\bmod d)$. Then $H_t$ meets every progression with difference 1, 2, the chosen $d$, or any difference in the upper half. Thus every upper certificate based on restricting differences needs at least two intermediate differences, even when the choice depends on $p$. At $p=31$ the published certificate uses exactly two, namely 3 and 4. [Lean characterization and sharp example](SparseDifferences.lean)
+
 ## Encoding the upper bound
 
 Each Boolean variable says whether its position is deleted. Every progression of a selected difference contributes a clause requiring at least one deletion. For each selected $d$, partition the interval into its residue classes. A class of length $L$ needs at least $\lfloor L/k\rfloor$ deletions by its disjoint blocks of length $k$. Reserving these minima in the other classes gives a cap for this one. In its prefix of length $i$ the count lies between $\lfloor i/k\rfloor$ and the smaller of $i$ and the cap minus $\lfloor(L-i)/k\rfloor$. Threshold variables record those prefix counts. Four implications express that advancing one position adds its deletion indicator. Between two prefixes a distance $tk$ apart the count must rise by at least $t$. Every hypothetical cover extends to a satisfying assignment by using its actual prefix counts. The residue-class count method was previously applied to the separate prime-length conjecture. [Prior work for Conjecture 4.2](https://github.com/Deldor14/open-math-agents/tree/6d79a1ea97e5a731ed89befca74c158718cfe3af/research/erdos142-parity/prime-cases)
