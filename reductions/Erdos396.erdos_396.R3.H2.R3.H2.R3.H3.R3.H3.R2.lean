@@ -6,6 +6,7 @@ import Mathlib.Data.Int.NatAbs
 import Mathlib.Data.ZMod.Basic
 import Mathlib.NumberTheory.Padics.PadicVal.Basic
 import Mathlib.Data.Nat.Choose.Central
+import Mathlib.NumberTheory.Primorial
 import Mathlib.NumberTheory.SumPrimeReciprocals
 import Mathlib.Tactic
 
@@ -128,14 +129,13 @@ theorem main : H1 → H2 → OMA.R_Erdos396_erdos_396_R3_H2_R3_H2_R3_H3_R3.H3 :=
       (show n = p ^ a * u + i by rw [← hu]; omega)
     exact largePrimes i hi p hp big a u ha hu hunit
 
-/-!
-The following unconditional partial result applies to the same descending
-blocks. For every length and any H, arbitrarily large aligned endpoints have
-all full prime-power factors q bounded by q^H ≤ n. At these endpoints the
-desired valuation inequality holds when p ≤ B or n < p^H for any fixed B.
-This is the polynomial construction of Balog and Wooley, On strings of
-consecutive integers with no large prime factors (1998), with the whole
-power at each large prime located in one cyclotomic factor.
+/-
+For every length and any H, a fixed polynomial gives aligned blocks
+whose full prime-power factors q satisfy q^H ≤ n. At primorial inputs
+the desired valuation inequality holds up to a positive multiple of log n
+and for n < p^H. The construction adapts Balog and Wooley, On strings
+of consecutive integers with no large prime factors (1998). Each large
+prime occurs in just one cyclotomic factor, which bounds its entire power.
 -/
 
 namespace SmoothBlocks
@@ -377,43 +377,44 @@ lemma degree_gap {z a d : ℕ} (hz : 0 < z) (ha : a < d) (hlarge : 2 ^ a < z) :
   _ = z ^ (a + 1) := (pow_succ' _ _).symm
   _ ≤ z ^ d := Nat.pow_le_pow_right hz ha
 
-/-- For any block length, any alignment modulus, and any positive reciprocal
-smoothness exponent H, there are arbitrarily large aligned endpoints where
-every full prime-power factor in the block has H-th power at most n. -/
-lemma aligned_power_smooth_blocks (t H M lower : ℕ) (hM : 0 < M) :
-    ∃ n : ℕ, lower < n ∧ t ≤ n ∧ M ∣ n + 1 ∧
-      ∀ j : ℕ, 0 < j → j ≤ t → ∀ p : ℕ, p.Prime →
-        (p ^ padicValNat p (n + 1 - j)) ^ H ≤ n := by
+/-- A fixed polynomial gives a power-smooth block at every positive input. -/
+lemma smooth_polynomial_family (t H M : ℕ) (hM : 0 < M) :
+    ∃ C D : ℕ, 0 < C ∧ 0 < D ∧ M ∣ C ∧
+      ∀ y : ℕ, 0 < y → t < C * y ^ D ∧
+        ∀ j : ℕ, 0 < j → j ≤ t → ∀ p : ℕ, p.Prime →
+          (p ^ padicValNat p (C * y ^ D - j)) ^ H < C * y ^ D := by
   obtain ⟨C, D, hC, hD, hMC, family⟩ := polynomial_family t H M hM
   let K := max t D
   let A := K.factorial
-  let base := max (max lower t) (max (t ^ H) (2 ^ D)) + 4
-  let Y := base * (A * A)
-  let N := C * Y ^ D
+  let base := max t (max (t ^ H) (2 ^ D)) + 4
+  let scale := base * (A * A)
   have hA : 0 < A := Nat.factorial_pos _
-  have hbaseY : base ≤ Y := by
-    simpa only [Nat.mul_one] using (Nat.mul_le_mul_left base (Nat.mul_pos hA hA))
-  have pastLower : lower + 4 ≤ base := Nat.add_le_add_right
-    ((le_max_left lower t).trans (le_max_left _ _)) 4
-  have pastT : t + 4 ≤ base := Nat.add_le_add_right
-    ((le_max_right lower t).trans (le_max_left _ _)) 4
+  have hb : 0 < base := by dsimp [base]; omega
+  have hscale : 0 < scale := Nat.mul_pos hb (Nat.mul_pos hA hA)
+  refine ⟨C * scale ^ D, D, Nat.mul_pos hC (pow_pos hscale D), hD,
+    hMC.trans (dvd_mul_right _ _), ?_⟩
+  intro y hy
+  let Y := scale * y
+  let N := C * Y ^ D
+  have rep : N = C * scale ^ D * y ^ D := by dsimp [N, Y]; rw [mul_pow, Nat.mul_assoc]
+  rw [← rep]
+  have hbaseY : base ≤ Y := calc
+    base ≤ scale := by simpa only [Nat.mul_one] using (Nat.mul_le_mul_left base (Nat.mul_pos hA hA))
+    _ ≤ Y := by simpa only [Nat.mul_one] using (Nat.mul_le_mul_left scale hy)
+  have pastT : t + 4 ≤ base := Nat.add_le_add_right (le_max_left _ _) 4
   have pastPower : t ^ H + 4 ≤ base := Nat.add_le_add_right
     ((le_max_left (t ^ H) (2 ^ D)).trans (le_max_right _ _)) 4
   have pastTwo : 2 ^ D + 4 ≤ base := Nat.add_le_add_right
     ((le_max_right (t ^ H) (2 ^ D)).trans (le_max_right _ _)) 4
-  have hY : 0 < Y := by omega
+  have hY : 0 < Y := hb.trans_le hbaseY
   have hYN : Y ≤ N := calc
     Y ≤ Y ^ D := by simpa only [pow_one] using (Nat.pow_le_pow_right hY hD : Y ^ 1 ≤ Y ^ D)
     _ ≤ N := by simpa only [Nat.one_mul] using (Nat.mul_le_mul_right (Y ^ D) hC)
   have hN : 0 < N := hY.trans_le hYN
-  have hs : N - 1 + 1 = N := Nat.sub_add_cancel hN
-  have hAY : A * A ∣ Y := dvd_mul_left _ _
+  have hAY : A * A ∣ Y := (dvd_mul_left (A * A) base).trans (dvd_mul_right scale y)
   have hYNdiv : Y ∣ N := (dvd_pow_self Y hD.ne').trans (dvd_mul_left _ _)
-  have hMN : M ∣ N := hMC.trans (dvd_mul_right _ _)
-  refine ⟨N - 1, by omega, by omega,
-    by rwa [hs], ?_⟩
+  refine ⟨by omega, ?_⟩
   intro j hj hjt p hp
-  rw [hs]
   let : Fact p.Prime := ⟨hp⟩
   by_cases small : p ≤ K
   · have halign : j * p ∣ N :=
@@ -421,7 +422,7 @@ lemma aligned_power_smooth_blocks (t H M lower : ℕ) (hM : 0 < M) :
         (Nat.dvd_factorial hp.pos small)).trans (hAY.trans hYNdiv)
     rw [aligned_factor hp hj hN halign]
     have hpower : p ^ padicValNat p j ≤ j := Nat.le_of_dvd hj pow_padicValNat_dvd
-    exact (Nat.pow_le_pow_left (hpower.trans hjt) H).trans (by omega)
+    exact (Nat.pow_le_pow_left (hpower.trans hjt) H).trans_lt (by omega)
   · obtain ⟨d, z, hd, hz, hdD, hthin, hfactor⟩ := family j hj hjt
     have hdle := Nat.le_of_dvd hD hdD
     obtain ⟨v, hv⟩ := hdD
@@ -467,6 +468,99 @@ lemma factorial_valuation_sum (p t : ℕ) [Fact p.Prime] :
     rw [sum_range_succ, ih, Nat.factorial_succ,
       padicValNat.mul (Nat.succ_ne_zero _) (Nat.factorial_ne_zero _), add_comm]
 
+/-- One positive constant works for all lower bounds and finite prime cutoffs.
+At the selected endpoints the valuation test holds for every prime below a
+fixed positive multiple of log n, and for every prime with n < p^H. -/
+lemma valuations_outside_logarithmic_window (t H M : ℕ) (hM : 0 < M) :
+    ∃ K : ℕ, 0 < K ∧ ∀ B lower : ℕ, ∃ n : ℕ, lower < n ∧ t ≤ n ∧ M ∣ n + 1 ∧
+      (∀ j : ℕ, 0 < j → j ≤ t → ∀ p : ℕ, p.Prime →
+        (p ^ padicValNat p (n + 1 - j)) ^ H ≤ n) ∧
+      ∀ p : ℕ, p.Prime → (p ≤ B ∨ 4 ^ (K * p) ≤ n ∨ n < p ^ H) →
+        ∑ i ∈ range t, padicValNat p (n - i) ≤ padicValNat p n.centralBinom := by
+  have hf : 0 < t.factorial := Nat.factorial_pos _
+  obtain ⟨C, D, hC, hD, hperiod, family⟩ :=
+    smooth_polynomial_family t H (M * t.factorial) (Nat.mul_pos hM hf)
+  refine ⟨D + 1, Nat.succ_pos _, ?_⟩
+  intro B lower
+  let L := max (max B lower) C + 3
+  let y := primorial L
+  let N := C * y ^ D
+  let n := N - 1
+  have hL : 2 < L := by dsimp [L]; omega
+  have low : lower < L := by dsimp [L]; omega
+  have cut : B ≤ L := by dsimp [L]; omega
+  have coeff : C ≤ L := by dsimp [L]; omega
+  have hy : 0 < y := primorial_pos L
+  have hLy : L < y := lt_primorial_self hL
+  have hyN : y ≤ N := calc
+    y ≤ y ^ D := by simpa only [pow_one] using (Nat.pow_le_pow_right hy hD : y ^ 1 ≤ y ^ D)
+    _ ≤ N := by simpa only [Nat.one_mul] using (Nat.mul_le_mul_right (y ^ D) hC)
+  have hN : 0 < N := hy.trans_le hyN
+  have hs : n + 1 = N := Nat.sub_add_cancel hN
+  have hnN : n < N := by dsimp [n]; omega
+  have hsize : N ≤ 4 ^ ((D + 1) * L) := calc
+    N ≤ 4 ^ L * (4 ^ L) ^ D := Nat.mul_le_mul (coeff.trans (hLy.le.trans (primorial_le_four_pow L)))
+      (Nat.pow_le_pow_left (primorial_le_four_pow L) D)
+    _ = 4 ^ ((D + 1) * L) := by rw [← pow_mul, ← pow_add]; congr 1; ring
+  obtain ⟨htN, smooth⟩ := family y hy
+  change t < N at htN
+  have hfac : t.factorial ∣ C := (dvd_mul_left t.factorial M).trans hperiod
+  have facN : t.factorial ∣ n + 1 := by rw [hs]; exact hfac.trans (dvd_mul_right _ _)
+  have modN : M ∣ n + 1 := by
+    rw [hs]; exact ((dvd_mul_right M t.factorial).trans hperiod).trans (dvd_mul_right _ _)
+  have bounds (j : ℕ) (hj : 0 < j) (hjt : j ≤ t) (p : ℕ) (hp : p.Prime) :
+      (p ^ padicValNat p (n + 1 - j)) ^ H ≤ n := by
+    rw [hs]
+    have h := smooth j hj hjt p hp
+    change (p ^ padicValNat p (N - j)) ^ H < N at h
+    omega
+  refine ⟨n, by omega, by omega, modN, bounds, ?_⟩
+  intro p hp hcase
+  let : Fact p.Prime := ⟨hp⟩
+  by_cases small : p ≤ L
+  · have hpY : p ∣ y ^ D := (hp.dvd_primorial_iff.mpr small).trans (dvd_pow_self y hD.ne')
+    have equal : ∑ i ∈ range t, padicValNat p (n - i) = ∑ i ∈ range t, padicValNat p (i + 1) := by
+      apply sum_congr rfl
+      intro i hi
+      have it := mem_range.mp hi
+      have hterm : (i + 1) ∣ C := (Nat.dvd_factorial (Nat.succ_pos i) it).trans hfac
+      have halign : (i + 1) * p ∣ n + 1 := by rw [hs]; exact Nat.mul_dvd_mul hterm hpY
+      simpa only [Nat.succ_eq_add_one, Nat.add_sub_add_right] using
+        aligned_factor hp (Nat.succ_pos i) (Nat.succ_pos n) halign
+    rw [equal, factorial_valuation_sum]
+    exact (padicValNat_dvd_iff_le_of_ne_one hp.ne_one (Nat.centralBinom_ne_zero _)).mp
+      (pow_padicValNat_dvd.trans (facN.trans (Nat.succ_dvd_centralBinom _)))
+  · have large : n < p ^ H := by
+      rcases hcase with fixed | logarithmic | large
+      · exact (small (fixed.trans cut)).elim
+      · have hpast := Nat.mul_le_mul_left (D + 1) (Nat.le_of_not_ge small)
+        exact ((hnN.trans_le hsize).not_ge
+          (logarithmic.trans' (Nat.pow_le_pow_right (by decide : 0 < 4) hpast))).elim
+      · exact large
+    have zero : ∑ i ∈ range t, padicValNat p (n - i) = 0 := by
+      apply sum_eq_zero
+      intro i hi
+      have bound := bounds (i + 1) (Nat.succ_pos i) (mem_range.mp hi) p hp
+      rw [Nat.add_sub_add_right] at bound
+      by_contra! positive
+      have hpow : p ≤ p ^ padicValNat p (n - i) := by
+        simpa only [pow_one] using (Nat.pow_le_pow_right hp.pos
+          (show 1 ≤ padicValNat p (n - i) by omega))
+      exact large.not_ge ((Nat.pow_le_pow_left hpow H).trans bound)
+    rw [zero]
+    exact Nat.zero_le _
+
+/-- For any block length, any alignment modulus, and any positive reciprocal
+smoothness exponent H, there are arbitrarily large aligned endpoints where
+every full prime-power factor in the block has H-th power at most n. -/
+lemma aligned_power_smooth_blocks (t H M lower : ℕ) (hM : 0 < M) :
+    ∃ n : ℕ, lower < n ∧ t ≤ n ∧ M ∣ n + 1 ∧
+      ∀ j : ℕ, 0 < j → j ≤ t → ∀ p : ℕ, p.Prime →
+        (p ^ padicValNat p (n + 1 - j)) ^ H ≤ n := by
+  obtain ⟨_, _, result⟩ := valuations_outside_logarithmic_window t H M hM
+  obtain ⟨n, hn, ht, ha, hs, _⟩ := result 0 lower
+  exact ⟨n, hn, ht, ha, hs⟩
+
 /-- At arbitrarily large aligned endpoints, every full prime-power factor is
 small and the desired central-binomial inequality holds outside the interval
 B < p ≤ n^(1/H). -/
@@ -476,45 +570,11 @@ lemma valuations_outside_middle (t H B M lower : ℕ) (hM : 0 < M) :
         (p ^ padicValNat p (n + 1 - j)) ^ H ≤ n) ∧
       ∀ p : ℕ, p.Prime → (p ≤ B ∨ n < p ^ H) →
         ∑ i ∈ range t, padicValNat p (n - i) ≤ padicValNat p n.centralBinom := by
-  let K := max B t
-  let A := K.factorial
-  let period := M * (A * A) * t.factorial
-  have ha : 0 < A := Nat.factorial_pos _
-  have hperiod : 0 < period := Nat.mul_pos (Nat.mul_pos hM (Nat.mul_pos ha ha)) (Nat.factorial_pos _)
-  obtain ⟨n, hn, htn, align, smooth⟩ := aligned_power_smooth_blocks t H period lower hperiod
-  have shared : M * (A * A) ∣ n + 1 := (dvd_mul_right (M * (A * A)) t.factorial).trans align
-  have fa : t.factorial ∣ n + 1 := (dvd_mul_left t.factorial (M * (A * A))).trans align
-  refine ⟨n, hn, htn, (dvd_mul_right M (A * A)).trans shared, smooth, ?_⟩
-  intro p hp hcase
-  let : Fact p.Prime := ⟨hp⟩
-  rcases hcase with small | large
-  · have equal : ∑ i ∈ range t, padicValNat p (n - i) =
-        ∑ i ∈ range t, padicValNat p (i + 1) := by
-      apply sum_congr rfl
-      intro i hi
-      have it : i < t := mem_range.mp hi
-      have block : (i + 1) * p ∣ A * A :=
-        Nat.mul_dvd_mul (Nat.dvd_factorial (Nat.succ_pos _) (it.trans_le (le_max_right _ _)))
-          (Nat.dvd_factorial hp.pos (small.trans (le_max_left _ _)))
-      have halign := (block.trans (dvd_mul_left (A * A) M)).trans shared
-      simpa only [Nat.succ_eq_add_one, Nat.add_sub_add_right] using
-        aligned_factor hp (Nat.succ_pos i) (Nat.succ_pos n) halign
-    rw [equal, factorial_valuation_sum]
-    exact (padicValNat_dvd_iff_le_of_ne_one hp.ne_one (Nat.centralBinom_ne_zero _)).mp
-      (pow_padicValNat_dvd.trans (fa.trans (Nat.succ_dvd_centralBinom _)))
-  · have zero : ∑ i ∈ range t, padicValNat p (n - i) = 0 := by
-      apply sum_eq_zero
-      intro i hi
-      have hit : i < t := mem_range.mp hi
-      have bound := smooth (i + 1) (Nat.succ_pos _) hit p hp
-      rw [Nat.add_sub_add_right] at bound
-      by_contra! positive
-      have hpow : p ≤ p ^ padicValNat p (n - i) := by
-        simpa only [pow_one] using (Nat.pow_le_pow_right hp.pos
-          (show 1 ≤ padicValNat p (n - i) by omega))
-      exact large.not_ge ((Nat.pow_le_pow_left hpow H).trans bound)
-    rw [zero]
-    exact Nat.zero_le _
+  obtain ⟨_, _, result⟩ := valuations_outside_logarithmic_window t H M hM
+  obtain ⟨n, hn, ht, ha, hs, checks⟩ := result B lower
+  refine ⟨n, hn, ht, ha, hs, ?_⟩
+  intro p hp h
+  exact checks p hp (h.imp_right Or.inr)
 
 end SmoothBlocks
 
