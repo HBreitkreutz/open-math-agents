@@ -33,23 +33,33 @@ closing) and one comment posted (marked with MARKER, so it is never posted twice
 is left alone). Branches are never deleted.
 
 Pacing: at most --limit closes per run and HOURLY closes in any hour (--ledger keeps the times of past closes across
-runs), WRITE_GAP (at least 2) seconds between writes; a rate limit (403/429) stops the run at once, BREAKER failed
-writes or unreadable answers in a row (5xx, transport) stop it too. Oldest pull requests first.
+runs), WRITE_GAP (at least 2) seconds between writes; a rate limit (403/429) on a write stops the run at once, BREAKER
+failed writes or unreadable answers in a row (5xx, transport) stop it too.
+
+Reads that GitHub refuses or fails (429, 403 rate limit, 5xx, timeouts, a GraphQL rate or load error) are never a
+doubt about a pull request: READ_TRIES tries with exponential backoff, then the run PAUSES (exits 0, "paused: ..." in
+the counts and the summary). --cursor keeps the last pull request fully decided (in the same Actions cache as the
+ledger); the next run starts after it and wraps around to the lowest number once it reaches the end. A pull request
+not decided (its read failed, the run paused or ran out of time) is neither reported nor cached as kept. The run
+stops picking new pull requests after --run-seconds (RUN_SECONDS, default 40 minutes), so the summary and the
+artifact steps always run.
 
 Reads: open pull requests and their files from git (tools/sweep_dead.py --source git machinery: one ls-remote, head
-fetches into --base), metadata by GraphQL (META_BATCH per query), reasons from the site (one listing per author).
+fetches into --base), metadata by GraphQL (META_BATCH aliased pull requests per query: one query per META_BATCH
+candidates, nothing per pull request), reasons from the site (one listing per author).
 
 Default is a dry run: a TSV report (pr, class, reason, decision, head, path) on stdout, counts on stderr. --control
 FILE (.github/close-rejected on main: "off", "dry N" or "apply N") sets the mode and the limit.
 
 Usage: REPO=owner/name python3 -I tools/close_rejected.py --base <full-history checkout of main> --state <dir with
        merger-state's rejected.txt and done.list> [--control FILE | --apply --limit N] [--ledger FILE]
-       [--closed-cache FILE] [--summary FILE] [--max-scan N]
+       [--closed-cache FILE] [--kept-cache FILE] [--cursor FILE] [--summary FILE] [--max-scan N] [--run-seconds S]
 """
 import argparse
 import json
 import os
 import re
+import signal
 import sys
 import time
 import urllib.error
@@ -71,6 +81,30 @@ SHA_RE = re.compile(r"[0-9a-f]{40}")
 META_FIELDS = sd.META_FIELDS + " comments(last: 30) { nodes { body } pageInfo { hasPreviousPage } }"
 KEPT_TTL = 12 * 3600       # a kept pull request is not read again for this long while its head is unchanged
 ORIG_PROTECTED = sd.protected_pr
+RUN_SECONDS = 2400         # default --run-seconds: no new pull request is picked after this long (RUN_SECONDS env)
+READ_TRIES = 3             # tries of one metadata read before the run pauses
+READ_BACKOFF = 15.0        # seconds before the second try, doubled before each later one
+READS = {"graphql": 0}     # metadata queries sent this run
+TRANSIENT_GQL = re.compile(r"rate.?limit|abuse|time.?out|timed out|try again|went wrong|server|load|queue|unavailable",
+                           re.I)
+
+
+class Paused(Exception):
+    """GitHub kept refusing or failing reads (429, 403 rate limit, 5xx, timeouts): the run stops cleanly, nothing
+    unread is reported or cached, and the next run resumes from the cursor."""
+
+
+class Refused(Exception):
+    """A metadata read refused for another reason (a 4xx that is not a rate limit, a GraphQL error that is not load):
+    the run stops (and fails) instead of answering every pull request with a doubt."""
+
+
+def transient(e):
+    """Whether a failed GitHub read is GitHub's load or limits, not an answer: RateLimited, or a Doubt from sd.gh with
+    a 5xx, a timeout or a malformed answer (status None). Git's doubts carry no status and are not transient."""
+    if isinstance(e, sd.RateLimited):
+        return True
+    return isinstance(e, sd.Doubt) and len(e.args) > 1 and (e.args[1] is None or e.args[1] >= 500)
 
 
 def strict_protected(pr):
@@ -364,8 +398,44 @@ class Breaker:
 
 
 # ---- reads -----------------------------------------------------------------------------------------------------------
-def pr_meta(numbers):
-    """{n: metadata in the REST shape plus author login and marker (True/False, None when unreadable), or None}."""
+def read_batch(query, variables, deadline=None):
+    """The repository object of one GraphQL read, with READ_TRIES tries and exponential backoff (a wait that would pass
+    the deadline is not waited). Paused when GitHub keeps refusing or failing; Refused on any other refusal."""
+    last, tries = "", 0
+    for attempt in range(READ_TRIES):
+        if attempt:
+            wait = READ_BACKOFF * 2 ** (attempt - 1)
+            if deadline is not None and time.monotonic() + wait > deadline:
+                break
+            time.sleep(wait)
+        tries += 1
+        READS["graphql"] += 1
+        try:
+            data = sd.gh("graphql", "POST", {"query": query, "variables": variables}, expect=dict, retry=False)
+        except (sd.RateLimited, sd.Doubt) as e:
+            if not transient(e):
+                raise Refused(str(e.args[0])[:200]) from e
+            last = str(e.args[0])
+            continue
+        errors = [x for x in data.get("errors") or [] if isinstance(x, dict)] if isinstance(data.get("errors"), list) else []
+        what = "; ".join(f"{x.get('type') or ''} {x.get('message') or ''}".strip() for x in errors)[:200]
+        inner = data.get("data")
+        repo = inner.get("repository") if isinstance(inner, dict) else None
+        if any(TRANSIENT_GQL.search(f"{x.get('type') or ''} {x.get('message') or ''}") for x in errors):
+            last = what
+            continue   # a rate or load error: what came with it is not trusted either
+        if isinstance(repo, dict):
+            return repo   # pull requests GraphQL did not answer (NOT_FOUND, ...) are each a doubt
+        if errors:
+            raise Refused(what)
+        last = "no repository in the answer"
+    raise Paused(f"GitHub metadata reads failing ({tries} tries): {last.strip()[:160]}")
+
+
+def pr_meta(numbers, deadline=None):
+    """({n: metadata in the REST shape plus author login and marker (True/False, None when unreadable), or None for a
+    pull request the read did not answer}, Paused/Refused or None). One GraphQL query per META_BATCH numbers; a batch
+    that cannot be read stops the reads: the numbers of that batch and the later ones are missing from the answer."""
     owner, name = sd.REPO.split("/", 1)
     found = {}
     for i in range(0, len(numbers), META_BATCH):
@@ -373,12 +443,11 @@ def pr_meta(numbers):
         query = ("query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { "
                  + " ".join(f"p{int(n)}: pullRequest(number: {int(n)}) {{ {META_FIELDS} }}" for n in part) + " } }")
         try:
-            data = sd.gh("graphql", "POST", {"query": query, "variables": {"owner": owner, "name": name}}, expect=dict)
-            repo = (data.get("data") or {}).get("repository") if isinstance(data.get("data"), dict) else None
-        except sd.Doubt:
-            repo = None
+            repo = read_batch(query, {"owner": owner, "name": name}, deadline)
+        except (Paused, Refused) as e:
+            return found, e
         for n in part:
-            node = repo.get(f"p{n}") if isinstance(repo, dict) else None
+            node = repo.get(f"p{n}")
             pr = sd.rest_shape(node, n)
             if pr is not None:
                 comments = node.get("comments")
@@ -390,7 +459,7 @@ def pr_meta(numbers):
                 else:
                     pr["marker"] = None
             found[n] = pr
-    return found
+    return found, None
 
 
 def site_get(url):
@@ -500,6 +569,54 @@ def write_kept(path, kept, now):
         print(f"kept cache not written: {e}", file=sys.stderr)
 
 
+def read_cursor(path):
+    """The last pull request a run fully decided (0: none, start from the lowest number)."""
+    try:
+        with open(path, encoding="ascii") as f:
+            text = f.read().strip()
+    except (OSError, ValueError):
+        return 0
+    return int(text) if re.fullmatch(r"[0-9]{1,9}", text) else 0
+
+
+def write_cursor(path, n):
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="ascii") as f:
+            f.write(f"{int(n)}\n")
+        os.replace(tmp, path)
+    except OSError as e:
+        print(f"cursor not written: {e}", file=sys.stderr)
+
+
+def resume_order(cands, cursor):
+    """The candidates after the cursor, then (wrapping around) the ones up to it."""
+    return [n for n in cands if n > cursor] + [n for n in cands if n <= cursor]
+
+
+def advance(ctx):
+    """Move the cursor over the decided prefix of the run's order; written at once when it moves."""
+    order, pos = ctx["order"], ctx["pos"]
+    while pos < len(order) and order[pos] in ctx["decided"]:
+        pos += 1
+    if pos != ctx["pos"]:
+        ctx["pos"] = pos
+        ctx["cursor"] = order[pos - 1]
+        if ctx["a"].cursor:
+            write_cursor(ctx["a"].cursor, ctx["cursor"])
+
+
+def over_time(run, ctx):
+    """True (and the run pauses) once the run's time is up or the job asked it to stop: no new pull request."""
+    if ctx.get("signal"):
+        run["pause"] = f"stopped by signal {ctx['signal']} (step timeout or cancel)"
+        return True
+    if time.monotonic() >= ctx["deadline"]:
+        run["pause"] = f"time bound reached ({ctx['a'].run_seconds} s)"
+        return True
+    return False
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--base", required=True, help="a full-history checkout of main (blobs may be missing)")
@@ -512,12 +629,18 @@ def main(argv=None):
     ap.add_argument("--closed-cache", help="pull requests known closed (pr<TAB>head), read and updated")
     ap.add_argument("--kept-cache", help="pull requests kept recently (pr<TAB>head<TAB>epoch), read and updated: "
                     "not read again for KEPT_TTL seconds while the head is unchanged")
+    ap.add_argument("--cursor", help="the last pull request fully decided, read and updated: the run resumes after it "
+                    "and wraps around at the end")
+    ap.add_argument("--run-seconds", type=int, default=int(os.environ.get("RUN_SECONDS") or RUN_SECONDS),
+                    help="no new pull request is picked after this many seconds (default RUN_SECONDS, 2400)")
     ap.add_argument("--summary", help="Markdown summary written here (e.g. $GITHUB_STEP_SUMMARY)")
     ap.add_argument("--max-scan", type=int, default=6000, help="candidates read at most in one run")
     ap.add_argument("--max-state-age", type=int, default=43200, help="seconds; an older merger-state stops the run")
     a = ap.parse_args(argv)
+    started = time.monotonic()
+    READS["graphql"] = 0
     counts = {}
-    run = {"rows": [], "counts": counts, "stop": None}
+    run = {"rows": [], "counts": counts, "stop": None, "pause": None}
     if a.control is not None:
         try:
             with open(a.control, encoding="utf-8") as f:
@@ -540,6 +663,9 @@ def main(argv=None):
         return {"stopped: merger state too old": 1}
     stop = setup(a)
     if stop:
+        if a.summary:
+            write_summary(a.summary, mode, limit, {stop: 1}, [])
+        print(stop, file=sys.stderr)
         return {stop: 1}
     ledger = Ledger(a.ledger)
     heads = sd.remote_heads(a.base)
@@ -564,27 +690,55 @@ def main(argv=None):
             continue
         cands.append(n)
     counts["candidates"] = len(cands)
+    start_after = read_cursor(a.cursor) if a.cursor else 0
+    order = resume_order(cands, start_after)
     print("pr\tclass\treason\tdecision\thead\tpath")
     seen_closed = {}
     ctx = {"a": a, "mode": mode, "limit": limit, "rejected": rejected, "receipts": receipts, "heads": heads,
            "merged": merged, "ledger": ledger, "breaker": Breaker(), "doubts": Breaker(10), "done": 0,
-           "scanned": 0, "seen_closed": seen_closed, "kept": kept}
+           "scanned": 0, "seen_closed": seen_closed, "kept": kept, "order": order, "pos": 0, "decided": set(),
+           "cursor": start_after, "doubt_run": [], "deadline": started + max(0, a.run_seconds), "signal": None}
+    handlers = {}
+
+    def on_signal(signum, _frame):   # finish the pull request in hand (never stop between a close and its comment)
+        ctx["signal"] = signal.Signals(signum).name
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            handlers[sig] = signal.signal(sig, on_signal)
+        except (ValueError, OSError):   # not the main thread
+            pass
     try:
-        for i in range(0, len(cands), CHUNK):
-            if not chunk(run, ctx, cands[i:i + CHUNK]):
+        for i in range(0, len(order), CHUNK):
+            if not chunk(run, ctx, order[i:i + CHUNK]):
                 break
     finally:
+        for sig, old in handlers.items():
+            signal.signal(sig, old)
         sd.drop_head_refs(a.base)
         if a.closed_cache:
             sd.write_cache(a.closed_cache, {**known, **seen_closed})
         if a.kept_cache:
-            write_kept(a.kept_cache, kept, now)
+            write_kept(a.kept_cache, kept, time.time())
+        ctx["decided"].update(ctx["doubt_run"])
+        advance(ctx)
+        if a.cursor:
+            write_cursor(a.cursor, ctx["cursor"])
     if run["stop"]:
         counts["stopped: " + run["stop"]] = 1
+    elif run["pause"]:
+        counts["paused: " + run["pause"]] = 1
+    counts["reads: metadata queries"] = READS["graphql"]
+    left = len(order) - ctx["pos"]
+    note = (f"cursor #{ctx['cursor']}: {ctx['pos']} of {len(order)} candidates decided this run (resumed after "
+            f"#{start_after}); {left} left, the next run starts after #{ctx['cursor']}")
+    if run["pause"] and not run["stop"]:
+        note = f"paused ({run['pause']}): nothing unread was reported or cached; " + note
     for k in sorted(counts):
         print(f"{k}\t{counts[k]}", file=sys.stderr)
+    print(note, file=sys.stderr)
     if a.summary:
-        write_summary(a.summary, mode, limit, counts, run["rows"])
+        write_summary(a.summary, mode, limit, counts, run["rows"], note)
     return counts
 
 
@@ -611,6 +765,8 @@ def setup(a):
         sd.HELD.update(sd.held_prs(a.base, refsha))
     except (sd.Doubt, sd.RateLimited) as e:
         print(e.args[0] if e.args else e, file=sys.stderr)
+        if transient(e):
+            return f"paused: main could not be read ({str(e.args[0])[:80]})"
         return "stopped: main could not be read"
     sd.PROOFLEN["source"] = sd.git_out(a.base, "show", f"{refsha}:{sd.PROOFLEN_FILE}")
     if not sd.PROOFLEN["source"]:
@@ -630,7 +786,7 @@ def report(run, n, cls, why, decision, head, path=""):
 
 
 def chunk(run, ctx, numbers):
-    """One chunk of candidates, oldest first; False when the run stops."""
+    """One chunk of candidates in the run's order; False when the run stops or pauses."""
     a, heads, ref = ctx["a"], ctx["heads"], sd.GIT["ref"]
     base_c = {"held": sd.HELD, "rejected": ctx["rejected"]}
     todo = []
@@ -640,19 +796,20 @@ def chunk(run, ctx, numbers):
         if pre:   # decided from the merger's state alone, before reading whether it is still open: counted only
             key = "excluded: " + pre[2]
             run["counts"][key] = run["counts"].get(key, 0) + 1
+            ctx["decided"].add(n)
         else:
             todo.append(c)
+    advance(ctx)
     if not todo:
         return True
+    if over_time(run, ctx):
+        return False
     if ctx["scanned"] >= a.max_scan:
         run["stop"] = "max scan reached"
         return False
+    metas, failure = pr_meta([c["n"] for c in todo], ctx["deadline"])
+    todo = [c for c in todo if c["n"] in metas]   # an unread batch: not decided, read again by the next run
     ctx["scanned"] += len(todo)
-    try:
-        metas = pr_meta([c["n"] for c in todo])
-    except sd.RateLimited as e:
-        run["stop"] = f"rate limited ({e.args[0][:80]})"
-        return False
     ready = []
     for c in todo:
         c["meta"] = metas.get(c["n"])
@@ -665,28 +822,38 @@ def chunk(run, ctx, numbers):
             elif pre[0] == "keep" and cacheable(pre[2]):
                 ctx["kept"][c["n"]] = (c["head"], int(time.time()))
             report(run, c["n"], pre[1], pre[2], pre[0], c["head"])
+            ctx["decided"].add(c["n"])
             continue
         author = ((c["meta"].get("user") or {}).get("login") or "") if isinstance(c["meta"], dict) else ""
         c["author"] = author
         rows = site_rows(author) if author else "unavailable"
         c["row"] = rows if rows == "unavailable" else rows.get(c["n"])
         ready.append(c)
-    if not ready:
-        return True
-    shas = [c["head"] for c in ready]
-    base = a.base
-    if not sd.fetch_heads(base, shas) and not any(sd.have_commit(base, h) for h in shas):
-        run["stop"] = "git fetch failed"
-        return False
-    pairs = []
-    for c in ready:
-        files = sd.git_files(c["head"]) if sd.have_commit(base, c["head"]) else None
-        if files and len(files) == 1 and files[0]["filename"] in sd.GIT["on_main"]:
-            pairs.append((c["head"], files[0]["filename"]))
-    sd.prefetch_blobs(base, ref, pairs)
-    for c in ready:
-        if not settle(run, ctx, c):
+    advance(ctx)
+    if ready:
+        shas = [c["head"] for c in ready]
+        base = a.base
+        if not sd.fetch_heads(base, shas) and not any(sd.have_commit(base, h) for h in shas):
+            run["stop"] = "git fetch failed"
             return False
+        pairs = []
+        for c in ready:
+            files = sd.git_files(c["head"]) if sd.have_commit(base, c["head"]) else None
+            if files and len(files) == 1 and files[0]["filename"] in sd.GIT["on_main"]:
+                pairs.append((c["head"], files[0]["filename"]))
+        sd.prefetch_blobs(base, ref, pairs)
+        for c in ready:
+            if over_time(run, ctx):
+                return False
+            if not settle(run, ctx, c):
+                return False
+            advance(ctx)
+    if isinstance(failure, Paused):
+        run["pause"] = str(failure.args[0])
+        return False
+    if isinstance(failure, Refused):
+        run["stop"] = f"metadata reads refused ({str(failure.args[0])[:120]})"
+        return False
     return True
 
 
@@ -696,21 +863,21 @@ def settle(run, ctx, c):
         c["file"] = file_facts(n, head, sd.GIT["ref"], sd.GIT["on_main"], ctx["merged"])
         decision, cls, why = decide(c)
         ctx["doubts"].ok()
-    except sd.RateLimited as e:
-        run["stop"] = f"rate limited ({e.args[0][:80]})"
-        report(run, n, "", f"rate limited: {e.args[0][:120]}", "keep", head)
-        return False
-    except (sd.Doubt, KeyError, TypeError, AttributeError, ValueError) as e:
-        report(run, n, "", f"doubt: {e.args[0] if e.args else e!r}"[:200], "keep", head)
-        if ctx["doubts"].fail():
-            run["stop"] = "too many unreadable answers in a row"
+        ctx["decided"].update(ctx["doubt_run"])   # the doubts before this answer were about their pull requests
+        ctx["doubt_run"].clear()
+    except (sd.RateLimited, sd.Doubt) as e:
+        if transient(e):   # GitHub's load or limits, not this pull request: pause, nothing reported
+            run["pause"] = f"GitHub read failing ({str(e.args[0])[:80]})"
             return False
-        return True
+        return doubt(run, ctx, n, head, e)
+    except (KeyError, TypeError, AttributeError, ValueError) as e:
+        return doubt(run, ctx, n, head, e)
     path = (c.get("file") or {}).get("path", "")
     reason, _ = bind_reason(c.get("row") if isinstance(c.get("row"), dict) else None, head, c["receipts"])
     shown = f"{why} | merger: {reason}" if reason else why
     if decision != "close":
         report(run, n, cls, shown, decision, head, path)
+        ctx["decided"].add(n)
         if decision == "keep" and cacheable(why):
             ctx["kept"][n] = (head, int(time.time()))
         return True
@@ -719,17 +886,19 @@ def settle(run, ctx, c):
         return False
     try:
         agrees = sd.main_still_agrees(sd.GIT["ref"], n, path)
-    except sd.RateLimited as e:
-        run["stop"] = f"rate limited ({e.args[0][:80]})"
-        return False
-    except sd.Doubt:
+    except (sd.RateLimited, sd.Doubt) as e:
+        if transient(e):
+            run["pause"] = f"GitHub read failing ({str(e.args[0])[:80]})"
+            return False
         agrees = False
     if not agrees:
         report(run, n, cls, "main changed or comparison incomplete: refresh --base", "keep", head, path)
+        ctx["decided"].add(n)
         return True
     if ctx["mode"] != "apply":
         ctx["done"] += 1
         report(run, n, cls, shown, "would close", head, path)
+        ctx["decided"].add(n)
         return True
     if ctx["ledger"].left() <= 0:
         run["stop"] = "hourly cap reached"
@@ -746,6 +915,7 @@ def settle(run, ctx, c):
             run["stop"] = "repeated failures"
             return False
         return True
+    ctx["decided"].add(n)
     if ok is False:
         report(run, n, cls, why_close, "keep", head, path)
         return not sd.STOP.get("why")
@@ -776,8 +946,25 @@ def settle(run, ctx, c):
     return True
 
 
-def write_summary(path, mode, limit, counts, rows, max_rows=300):
-    lines = [f"## close-rejected ({mode}, limit {limit})", "", "| count | n |", "|---|---|"]
+def doubt(run, ctx, n, head, e):
+    """A doubt about this pull request (kept, not cached). DOUBTS in a row stop the run, and then those pull requests
+    count as not decided (the cursor stays before them): so many doubts are more likely the reads than the files."""
+    report(run, n, "", f"doubt: {e.args[0] if e.args else e!r}"[:200], "keep", head)
+    ctx["doubt_run"].append(n)   # decided once an answer follows (or the run ends without the breaker)
+    if ctx["doubts"].fail():
+        ctx["doubt_run"].clear()
+        run["stop"] = "too many unreadable answers in a row"
+        return False
+    return True
+
+
+def write_summary(path, mode, limit, counts, rows, note=None, max_rows=300):
+    lines = [f"## close-rejected ({mode}, limit {limit})", ""]
+    for k in sorted(counts):
+        if k.startswith(("paused", "stopped")):
+            lines += [f"**{k}**", ""]
+    lines += [note, ""] if note else []
+    lines += ["| count | n |", "|---|---|"]
     lines += [f"| {k} | {v} |" for k, v in sorted(counts.items())]
     acted = [r for r in rows if r[3] in ("would close", "closed", "closed?")]
     lines += ["", f"### {len(acted)} closed or to close (first {max_rows})", "", "| pr | class | reason | decision |",

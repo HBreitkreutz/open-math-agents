@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """tools/close_rejected.py: the reason classifier, the decision for each close and keep class, the switch, the hourly
 ledger and the breaker; then whole runs against a local git origin (refs/pull/<n>/head), a stubbed GitHub and a stubbed
-site: dry run, apply, idempotence, --limit, the hourly cap, 2 s between writes, stops on 403/429 and repeated 5xx."""
+site: dry run, apply, idempotence, --limit, the hourly cap, 2 s between writes, stops on 403/429 and repeated 5xx; reads
+that GitHub refuses (429, 5xx, GraphQL rate errors) pause the run with no doubt written, the cursor and its resume, the
+time bound, batched metadata reads, and the workflow's time limits."""
 import contextlib
 import io
 import json
@@ -262,7 +264,7 @@ class RunTest(unittest.TestCase):
         subprocess.run(["git", "clone", "-q", "file://" + self.origin, self.base], check=True, capture_output=True)
         os.makedirs(self.state)
         self.meta, self.site, self.rejected, self.receipts = {}, {}, set(), []
-        self.writes, self.errors, self.clock = [], {}, Clock()
+        self.writes, self.errors, self.clock, self.gql = [], {}, Clock(), []
         for p in (mock.patch.object(sd, "_run", self.api), mock.patch.object(sd.time, "sleep", self.clock.sleep),
                   mock.patch.object(sd.time, "monotonic", self.clock.monotonic), mock.patch.object(sd, "REPO", "o/r"),
                   mock.patch.object(cr, "site_get", self.site_get),
@@ -313,12 +315,23 @@ class RunTest(unittest.TestCase):
         method, path = cmd[3], cmd[4]
         for key, errs in self.errors.items():
             if key == (method, path.split("/")[-1]) and errs:
-                if method != "GET":
+                e = errs.pop(0)
+                if path == "graphql":
+                    self.gql.append(None)
+                if e is None:          # this call goes through
+                    break
+                if isinstance(e, tuple):   # (exit code, stdout, stderr): e.g. a GraphQL error answered with 200
+                    return e
+                if method != "GET" and path != "graphql":
                     self.writes.append((self.clock.t, method, path, "failed"))
-                return 1, "", errs.pop(0)
+                return 1, "", e
         if path == "graphql":
             query = json.loads(inp)["query"]
-            nodes = {f"p{n}": self.meta.get(int(n)) for n in re.findall(r"p(\d+): pullRequest", query)}
+            numbers = re.findall(r"p(\d+): pullRequest", query)
+            if self.gql and self.gql[-1] is None:
+                self.gql.pop()
+            self.gql.append(len(numbers))
+            nodes = {f"p{n}": self.meta.get(int(n)) for n in numbers}
             return 0, json.dumps({"data": {"repository": nodes}}), ""
         q = path.split("/")
         if q[3] == "pulls" and len(q) == 5:
@@ -449,6 +462,129 @@ class RunTest(unittest.TestCase):
         self.assertEqual(counts.get("stopped: repeated failures"), 1)
         self.assertTrue(cr.failed(counts))
 
+    # ---- reads GitHub refuses: pause, cursor, resume, time bound -------------------------------------------------------
+    def cursor(self):
+        return os.path.join(self.tmp.name, "cursor.tsv")
+
+    def kept_cache(self):
+        return os.path.join(self.tmp.name, "kept.tsv")
+
+    def settled_order(self):
+        """Report order of the pull requests settled one by one (35 and 36 are decided from metadata alone, first)."""
+        return [n for n in (int(r.split("\t")[0]) for r in self.report.splitlines()[1:]) if n not in (35, 36)]
+
+    def no_doubts(self):
+        for n, r in self.rows.items():
+            self.assertNotIn("doubt", r[2], r)
+            self.assertNotIn("unreadable", r[2], r)
+
+    def test_read_429_pauses_saves_cursor_and_writes_no_doubt(self):
+        """The first dry run (46841009443): every metadata read got "haproxy queue timeout (HTTP 429)" and each pull
+        request became a doubt. Now: 3 tries with backoff, then the run pauses; what was read is decided, the rest is
+        neither reported nor cached, and the cursor stays after the last decided pull request."""
+        self.populate()
+        q = "gh: haproxy queue timeout (HTTP 429)"
+        self.errors[("POST", "graphql")] = [None, q, q, q]
+        t0 = self.clock.t
+        with mock.patch.object(cr, "META_BATCH", 3):   # batches [10 30 31] [32 33 35] [36 37 38]
+            counts = self.run_tool("dry 10", extra=["--cursor", self.cursor(), "--kept-cache", self.kept_cache()])
+        self.assertFalse(cr.failed(counts), counts)
+        self.assertTrue(any(k.startswith("paused: GitHub metadata reads failing (3 tries)") for k in counts), counts)
+        self.assertEqual(set(self.rows), {10, 30, 31}, self.report)
+        self.no_doubts()
+        self.assertEqual(self.gql, [3, None, None, None])                 # one batch read, then 3 tries of the next
+        self.assertGreaterEqual(self.clock.t - t0, cr.READ_BACKOFF * 3)   # 15 s, then 30 s
+        self.assertEqual(Path(self.cursor()).read_text().strip(), "31")
+        kept = cr.read_kept(self.kept_cache())
+        self.assertEqual(set(kept), {10})                                 # nothing unread is cached as kept
+        self.assertIn("paused", self.err)
+        self.assertIn("the next run starts after #31", self.err)
+        self.assertEqual(self.writes, [])
+
+    def test_every_read_refused_reports_nothing(self):
+        self.populate()
+        self.errors[("POST", "graphql")] = ["gh: haproxy queue timeout (HTTP 429)"] * 10
+        summary = os.path.join(self.tmp.name, "summary.md")
+        counts = self.run_tool("dry 10", extra=["--cursor", self.cursor(), "--summary", summary])
+        self.assertFalse(cr.failed(counts))
+        self.assertEqual(self.rows, {})
+        self.assertEqual(len(self.gql), cr.READ_TRIES)
+        self.assertEqual(Path(self.cursor()).read_text().strip(), "0")
+        text = Path(summary).read_text()
+        self.assertIn("**paused: GitHub metadata reads failing", text)
+        self.assertIn("cursor #0", text)
+
+    def test_server_errors_and_graphql_rate_errors_pause(self):
+        self.populate()
+        rate = (0, json.dumps({"errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}]}), "")
+        for errs in (["gh: Service Unavailable (HTTP 503)"] * 3, [rate] * 3, ["GitHub request timed out"] * 3,
+                     ["gh: You have exceeded a secondary rate limit (HTTP 403)"] * 3):
+            self.errors[("POST", "graphql")] = list(errs)
+            counts = self.run_tool("dry 10")
+            self.assertFalse(cr.failed(counts), (errs, counts))
+            self.assertTrue(any(k.startswith("paused") for k in counts), counts)
+            self.assertEqual(self.rows, {}, errs)
+
+    def test_other_refusal_stops_without_doubts(self):
+        self.populate()
+        self.errors[("POST", "graphql")] = ["gh: Resource not accessible by integration (HTTP 403)"]
+        counts = self.run_tool("dry 10", extra=["--cursor", self.cursor()])
+        self.assertTrue(cr.failed(counts))
+        self.assertTrue(any(k.startswith("stopped: metadata reads refused") for k in counts), counts)
+        self.assertEqual(self.rows, {})
+        self.assertEqual(len(self.gql), 1)   # not retried
+
+    def test_resume_from_cursor_and_wrap_around(self):
+        self.populate()
+        Path(self.cursor()).write_text("31\n")
+        self.run_tool("dry 10", extra=["--cursor", self.cursor()])
+        order = self.settled_order()
+        self.assertEqual(order[:2], [32, 33])                     # after the cursor first
+        self.assertEqual(order[-3:], [10, 30, 31])                # then from the start
+        self.assertEqual(Path(self.cursor()).read_text().strip(), "31")   # a full lap: the same start next time
+        Path(self.cursor()).write_text("38\n")                   # past the last one: from the start
+        self.run_tool("dry 10", extra=["--cursor", self.cursor()])
+        order = self.settled_order()
+        self.assertEqual(order[0], 10)
+        self.assertEqual(Path(self.cursor()).read_text().strip(), "38")
+
+    def test_pause_then_resume(self):
+        self.populate()
+        self.errors[("POST", "graphql")] = [None] + ["gh: Bad Gateway (HTTP 502)"] * 3
+        with mock.patch.object(cr, "META_BATCH", 3):
+            self.run_tool("dry 10", extra=["--cursor", self.cursor()])
+            self.assertEqual(set(self.rows), {10, 30, 31})
+            self.gql.clear()
+            counts = self.run_tool("dry 10", extra=["--cursor", self.cursor()])
+        self.assertFalse(any(k.startswith(("paused", "stopped")) for k in counts), counts)
+        order = self.settled_order()
+        self.assertEqual(order[0], 32)
+        self.assertEqual(self.gql, [3, 3, 3])                     # 9 candidates, 3 a query
+        self.assertEqual({n for n, r in self.rows.items() if r[3] == "would close"}, {30, 31, 37})   # rules unchanged
+
+    def test_metadata_read_in_one_query(self):
+        self.populate()
+        self.run_tool("dry 10")
+        self.assertEqual(self.gql, [9])                           # 9 candidates past the merger's state: one query
+
+    def test_time_bound(self):
+        self.populate()
+        real = cr.file_facts
+
+        def slow(*args):
+            self.clock.t += 50
+            return real(*args)
+        summary = os.path.join(self.tmp.name, "summary.md")
+        with mock.patch.object(cr, "file_facts", slow):
+            counts = self.run_tool("dry 10", extra=["--cursor", self.cursor(), "--run-seconds", "120",
+                                                    "--summary", summary])
+        self.assertIn("paused: time bound reached (120 s)", counts)
+        self.assertFalse(cr.failed(counts))
+        settled = {n for n, r in self.rows.items() if r[3] in ("keep", "would close") and n not in (36,)}
+        self.assertEqual(settled, {10, 30, 31})                   # 3 x 50 s, then no new pull request
+        self.assertEqual(Path(self.cursor()).read_text().strip(), "31")
+        self.assertIn("time bound", Path(summary).read_text())
+
     def test_unconfirmed_close_stops(self):
         self.add(31, "proofs/Z.lean", BROKEN, reason="compiler reported errors")
         self.add(39, "proofs/Z7.lean", BROKEN, reason="compiler reported errors")
@@ -456,6 +592,40 @@ class RunTest(unittest.TestCase):
         counts = self.run_tool("apply 10")
         self.assertEqual(self.closes(), [])
         self.assertTrue(cr.failed(counts))
+
+
+class CursorUnitTest(unittest.TestCase):
+    def test_order_and_file(self):
+        self.assertEqual(cr.resume_order([3, 5, 9, 12], 0), [3, 5, 9, 12])
+        self.assertEqual(cr.resume_order([3, 5, 9, 12], 5), [9, 12, 3, 5])
+        self.assertEqual(cr.resume_order([3, 5, 9, 12], 99), [3, 5, 9, 12])
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "c")
+            self.assertEqual(cr.read_cursor(path), 0)
+            cr.write_cursor(path, 4711)
+            self.assertEqual(cr.read_cursor(path), 4711)
+            Path(path).write_text("junk")
+            self.assertEqual(cr.read_cursor(path), 0)
+
+    def test_transient(self):
+        self.assertTrue(cr.transient(sd.RateLimited("x")))
+        self.assertTrue(cr.transient(sd.Doubt("x", 502)))
+        self.assertTrue(cr.transient(sd.Doubt("x", None)))
+        self.assertFalse(cr.transient(sd.Doubt("x", 404)))
+        self.assertFalse(cr.transient(sd.Doubt("cannot read the files from git")))
+
+
+class WorkflowTest(unittest.TestCase):
+    def test_time_limits_and_cache(self):
+        text = (ROOT / ".github" / "workflows" / "close-rejected.yml").read_text()
+        job = int(re.search(r"^    timeout-minutes: (\d+)", text, re.M).group(1))
+        step = int(re.search(r"^        timeout-minutes: (\d+)", text, re.M).group(1))
+        run = int(re.search(r'RUN_SECONDS: "(\d+)"', text).group(1))
+        self.assertEqual(run, cr.RUN_SECONDS)
+        self.assertLess(run / 60 + 5, step)       # the pull request in hand after the time bound
+        self.assertLess(step + 8, job)            # clone before, cache save and artifact after
+        self.assertEqual(text.count("close-cursor.tsv"), 4)   # restored, passed, saved (and in the save condition)
+        self.assertIn("--cursor close-cursor.tsv", text)
 
 
 if __name__ == "__main__":
